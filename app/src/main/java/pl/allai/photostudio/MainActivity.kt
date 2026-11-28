@@ -13,10 +13,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -28,52 +29,153 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun StudioApp() {
-    var imageUri by remember { mutableStateOf<Uri?>(null) }
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("studio_settings", 0) }
+    val scope = rememberCoroutineScope()
+    var sourceUri by remember { mutableStateOf<Uri?>(null) }
+    var resultBytes by remember { mutableStateOf<ByteArray?>(null) }
     var prompt by remember { mutableStateOf("") }
-    var mode by remember { mutableStateOf("Internet") }
-    var status by remember { mutableStateOf("Wybierz zdjęcie i opisz, co chcesz zmienić.") }
-    var endpoint by remember { mutableStateOf("") }
+    var endpoint by remember { mutableStateOf(prefs.getString("endpoint", "") ?: "") }
+    var model by remember { mutableStateOf(prefs.getString("model", "gpt-image-1") ?: "gpt-image-1") }
     var apiKey by remember { mutableStateOf("") }
+    var mode by remember { mutableStateOf("Internet") }
+    var generateFromText by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("Wybierz zdjęcie albo przełącz na tworzenie od zera. Skonfiguruj zgodne API w ustawieniach.") }
+    var savedUri by remember { mutableStateOf<String?>(null) }
     var showSettings by remember { mutableStateOf(false) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { imageUri = it }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) {
+        sourceUri = it
+        resultBytes = null
+        savedUri = null
+    }
+
     MaterialTheme(colorScheme = darkColorScheme()) {
         Scaffold(topBar = {
             TopAppBar(title = { Text("ALL AI PHOTO") }, actions = {
-                IconButton(onClick = { showSettings = !showSettings }) { Icon(Icons.Default.Settings, "Ustawienia") }
+                IconButton(onClick = { showSettings = !showSettings }) {
+                    Icon(Icons.Default.Settings, contentDescription = "Ustawienia")
+                }
             })
         }) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(
+                Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
                 Text("UNLIMITED STUDIO", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-                Text("Edytor zdjęć AI • interfejs polski", style = MaterialTheme.typography.bodyMedium)
+                Text("Edytuj zdjęcia lub twórz obrazy z opisu.", style = MaterialTheme.typography.bodyMedium)
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = mode == "Internet", onClick = { mode = "Internet" }, label = { Text("Modele online") })
-                    FilterChip(selected = mode == "Lokalny", onClick = { mode = "Lokalny" }, label = { Text("Modele lokalne") })
+                    FilterChip(selected = !generateFromText, onClick = { generateFromText = false }, label = { Text("Edytuj zdjęcie") })
+                    FilterChip(selected = generateFromText, onClick = { generateFromText = true }, label = { Text("Utwórz od zera") })
                 }
-                OutlinedButton(onClick = { picker.launch("image/*") }, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.AddPhotoAlternate, null); Spacer(Modifier.width(8.dp)); Text("Wybierz zdjęcie")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = mode == "Internet", onClick = { mode = "Internet" }, label = { Text("API internetowe") })
+                    FilterChip(selected = mode == "Lokalny", onClick = { mode = "Lokalny" }, label = { Text("Serwer lokalny / LAN") })
                 }
-                imageUri?.let { AsyncImage(model = it, contentDescription = "Wybrane zdjęcie", modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) }
-                OutlinedTextField(value = prompt, onValueChange = { prompt = it }, modifier = Modifier.fillMaxWidth(), minLines = 3, label = { Text("Co mam zmienić na zdjęciu?") }, placeholder = { Text("Np. zmień ubranie, tło lub oświetlenie…") })
-                Button(onClick = {
-                    status = when {
-                        imageUri == null -> "Najpierw wybierz zdjęcie."
-                        prompt.isBlank() -> "Wpisz opis edycji."
-                        mode == "Lokalny" -> "Tryb lokalny: nie skonfigurowano jeszcze lokalnego silnika generowania. Sam interfejs nie wykonuje edycji AI."
-                        endpoint.isBlank() -> "Dodaj adres zgodnego API modelu w Ustawieniach, aby uruchomić edycję online."
-                        else -> "Połączenie z API nie jest jeszcze wdrożone. To wersja bazowa interfejsu."
+
+                if (!generateFromText) {
+                    OutlinedButton(onClick = { picker.launch("image/*") }, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.AddPhotoAlternate, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (sourceUri == null) "Wybierz zdjęcie" else "Zmień zdjęcie")
                     }
-                }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.AutoFixHigh, null); Spacer(Modifier.width(8.dp)); Text("Edytuj zdjęcie AI") }
+                    sourceUri?.let { AsyncImage(model = it, contentDescription = "Zdjęcie źródłowe", modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp)) }
+                }
+
+                OutlinedTextField(
+                    value = prompt, onValueChange = { prompt = it }, modifier = Modifier.fillMaxWidth(),
+                    minLines = 3, label = { Text(if (generateFromText) "Opisz obraz do wygenerowania" else "Opisz dokładnie edycję") },
+                    placeholder = { Text(if (generateFromText) "Np. realistyczny portret w świetle studyjnym…" else "Np. zmień ubranie na sportowe, zachowaj twarz i tło…") }
+                )
+
+                Button(
+                    enabled = !busy && prompt.isNotBlank() && (generateFromText || sourceUri != null),
+                    onClick = {
+                        val base = endpoint.trim().trimEnd('/')
+                        val selectedImage = sourceUri
+                        if (base.isBlank()) {
+                            status = "Otwórz Ustawienia i wpisz adres API zakończony zwykle na /v1."
+                        } else if (mode == "Lokalny" && !base.startsWith("http://") && !base.startsWith("https://")) {
+                            status = "Adres serwera musi zaczynać się od http:// lub https://."
+                        } else {
+                            busy = true
+                            status = "Wysyłanie zadania do modelu…"
+                            resultBytes = null
+                            savedUri = null
+                            scope.launch {
+                                try {
+                                    val bytes = if (generateFromText) {
+                                        ImageApi.generate(base, apiKey.trim(), model.trim(), prompt.trim())
+                                    } else {
+                                        ImageApi.edit(context, base, apiKey.trim(), model.trim(), selectedImage!!, prompt.trim())
+                                    }
+                                    resultBytes = bytes
+                                    status = "Gotowe. Sprawdź wynik poniżej i zapisz go w galerii."
+                                } catch (e: Exception) {
+                                    status = "Błąd: ${e.message ?: "Nie udało się wykonać zadania."}"
+                                } finally { busy = false }
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    else Icon(Icons.Default.AutoFixHigh, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (busy) "Przetwarzanie…" else if (generateFromText) "Generuj obraz AI" else "Edytuj zdjęcie AI")
+                }
+
                 Text(status, style = MaterialTheme.typography.bodySmall)
+                resultBytes?.let { bytes ->
+                    HorizontalDivider()
+                    Text("Wynik", style = MaterialTheme.typography.titleMedium)
+                    AsyncImage(model = bytes, contentDescription = "Wygenerowany obraz", modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp))
+                    Button(onClick = {
+                        try {
+                            savedUri = ImageSaver.save(context, bytes)
+                            status = "Zapisano obraz w galerii: Pictures/ALL AI PHOTO"
+                        } catch (e: Exception) {
+                            status = "Błąd zapisu: ${e.message}"
+                        }
+                    }, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.SaveAlt, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (savedUri == null) "Zapisz w galerii" else "Zapisano w galerii")
+                    }
+                }
+
                 if (showSettings) {
                     HorizontalDivider()
-                    Text("Konfiguracja modeli", style = MaterialTheme.typography.titleMedium)
-                    OutlinedTextField(value = endpoint, onValueChange = { endpoint = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Adres API zgodnego z OpenAI") }, placeholder = { Text("https://…/v1") })
-                    OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Klucz API (opcjonalny)") })
-                    Text("Klucz jest przechowywany tylko w pamięci tej sesji. Nie wpisuj danych, którym nie ufasz.", style = MaterialTheme.typography.bodySmall)
-                    Text("Silniki lokalne wymagają osobnego modelu i pamięci urządzenia; duże modele obrazu mogą przekraczać możliwości telefonu.", style = MaterialTheme.typography.bodySmall)
+                    Text("Ustawienia silnika AI", style = MaterialTheme.typography.titleMedium)
+                    OutlinedTextField(
+                        value = endpoint, onValueChange = { endpoint = it },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("Adres API (np. https://…/v1)") }
+                    )
+                    OutlinedTextField(
+                        value = model, onValueChange = { model = it },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("Nazwa modelu obrazów") }
+                    )
+                    OutlinedTextField(
+                        value = apiKey, onValueChange = { apiKey = it },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("Klucz API") }, placeholder = { Text("Wklej klucz dostawcy") }
+                    )
+                    Button(onClick = {
+                        prefs.edit().putString("endpoint", endpoint.trim()).putString("model", model.trim()).apply()
+                        status = "Zapisano adres API i nazwę modelu. Klucz API pozostaje tylko w pamięci tej sesji."
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Zapisz ustawienia") }
+                    Text(
+                        "Tryb API internetowego łączy się z dostawcą przez HTTPS. Tryb serwera lokalnego/LAN łączy się z własnym serwerem modeli w sieci. To nie jest jeszcze wbudowany silnik offline działający samodzielnie na telefonie. Klucz API nie jest trwale zapisywany.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
                 }
-                Spacer(Modifier.height(20.dp))
-                Text("Wersja rozwojowa 0.1 • aplikacja nie wysyła zdjęć ani nie wykonuje jeszcze transformacji.", style = MaterialTheme.typography.labelSmall)
+                Text(
+                    "Obsługiwane są zgodne z OpenAI Images API endpointy /images/edits i /images/generations. Dostawca może wymagać własnego klucza, modelu i opłat.",
+                    style = MaterialTheme.typography.labelSmall
+                )
             }
         }
     }
